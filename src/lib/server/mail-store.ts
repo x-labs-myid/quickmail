@@ -9,6 +9,7 @@ import { labelsForEmails } from './labels';
 import type {
 	ClassificationSource,
 	DeliveryStatus,
+	EmailProviderKind,
 	EmailAttachmentMeta,
 	EmailRow,
 	EmailSummary,
@@ -21,17 +22,9 @@ import type {
 	ThreadMessage,
 	ThreadSummary
 } from '$lib/types';
+import { chunkIds } from './d1-chunks';
+import { isD1ConstraintError, stageAttachmentBytes, type InboundFile } from './attachments';
 
-/** D1 caps bound parameters at 100; leave room for user_id and SET values. */
-const D1_IN_CHUNK = 80;
-
-function chunkIds(ids: string[], size = D1_IN_CHUNK): string[][] {
-	const groups: string[][] = [];
-	for (let i = 0; i < ids.length; i += size) {
-		groups.push(ids.slice(i, i + size));
-	}
-	return groups;
-}
 
 export async function getUserIdByEmail(db: D1Database, email: string): Promise<string | null> {
 	const row = await db
@@ -62,6 +55,8 @@ export async function insertEmail(
 		domainId?: string | null;
 		addressId?: string | null;
 		providerId?: string | null;
+		transport?: EmailProviderKind;
+		inboundDelivery?: { key: string; revision: number; bucket?: R2Bucket; files?: InboundFile[] };
 		status?: MailStatus | null;
 		isRead?: boolean;
 		/** Disable fallback grouping when this message must start a conversation. */
@@ -88,14 +83,17 @@ export async function insertEmail(
 		subjectMatch: input.subjectMatch ?? input.status !== 'draft'
 	});
 
-	await db
+	const delivery = input.inboundDelivery;
+	const insert = db
 		.prepare(
 			`INSERT INTO emails (
 				id, user_id, direction, from_addr, from_name, to_addr, cc_addr, bcc_addr, subject,
 				body_text, body_html, message_id, in_reply_to, references_header,
 				reply_to_email_id, thread_id, thread_key,
-				domain_id, address_id, provider_id, status, status_at, is_read
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), ?)`
+				domain_id, address_id, provider_id, status, status_at, is_read${input.transport ? ', transport_kind' : ''}${delivery ? ', inbound_delivery_key' : ''}
+			) ${delivery ? 'SELECT' : 'VALUES ('} ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), ?${input.transport ? ', ?' : ''}${delivery ? `, ? WHERE EXISTS (
+				SELECT 1 FROM domains WHERE id = ? AND routing_revision = ? AND disconnected_at IS NULL
+			) ON CONFLICT(inbound_delivery_key) DO NOTHING` : ')'}`
 		)
 		.bind(
 			id,
@@ -119,9 +117,40 @@ export async function insertEmail(
 			input.addressId ?? null,
 			input.providerId ?? null,
 			input.status ?? null,
-			input.isRead ? 1 : 0
-		)
-		.run();
+			input.isRead ? 1 : 0,
+			...(input.transport ? [input.transport] : []),
+			...(delivery ? [delivery.key, input.domainId ?? null, delivery.revision] : [])
+		);
+	if (delivery) {
+		const staged: Awaited<ReturnType<typeof stageAttachmentBytes>>[] = [];
+		let submitted = false;
+		try {
+			for (const file of delivery.files ?? []) staged.push(await stageAttachmentBytes(db, delivery.bucket!, id, file));
+			submitted = true;
+			const [result] = await db.batch([
+				insert,
+				...staged.map((part) => part.insert),
+				db.prepare(`UPDATE emails SET archived_at = NULL, updated_at = datetime('now')
+					WHERE user_id = ? AND COALESCE(thread_id, id) = ? AND EXISTS (SELECT 1 FROM emails WHERE id = ?)`)
+					.bind(input.userId, threadId, id)
+			]);
+			if (result.meta.changes) return id;
+			submitted = false;
+			if (await hasInboundDelivery(db, delivery.key)) return '';
+			throw new Error('Receiving configuration changed during delivery; retry');
+		} catch (error) {
+			if (submitted) {
+				const outcome = await db.prepare('SELECT EXISTS (SELECT 1 FROM emails WHERE id = ?) AS committed')
+					.bind(id).first<{ committed: number }>().catch(() => null);
+				if (outcome?.committed) return id;
+				if (isD1ConstraintError(error)) submitted = false;
+			}
+			throw error;
+		} finally {
+			if (!submitted && staged.length) await Promise.allSettled(staged.map((part) => delivery.bucket!.delete(part.storageKey)));
+		}
+	}
+	await insert.run();
 
 	// A new inbound reply brings an archived conversation back to the inbox.
 	// Clear the thread-wide archive state after the message is safely stored.
@@ -166,13 +195,18 @@ export async function getThreadKey(db: D1Database, emailId: string): Promise<str
 }
 
 /** Already stored? Resend retries webhooks, so inbound writes must be idempotent. */
+export async function hasInboundDelivery(db: D1Database, key: string): Promise<boolean> {
+	return Boolean(await db.prepare('SELECT 1 FROM emails WHERE inbound_delivery_key = ?').bind(key).first());
+}
+
 export async function emailExistsByProviderId(
 	db: D1Database,
-	providerId: string
+	providerId: string,
+	recipient?: string
 ): Promise<boolean> {
 	const row = await db
-		.prepare('SELECT id FROM emails WHERE provider_id = ?')
-		.bind(providerId)
+		.prepare(`SELECT id FROM emails WHERE provider_id = ? AND direction = 'inbound' AND transport IS NULL AND transport_kind IS NULL${recipient ? ' AND to_addr = ? COLLATE NOCASE' : ''}`)
+		.bind(providerId, ...(recipient ? [recipient] : []))
 		.first<{ id: string }>();
 	return Boolean(row);
 }
@@ -187,7 +221,7 @@ export async function updateEmailStatusByProviderId(
 	await db
 		.prepare(
 			`UPDATE emails SET status = ?, status_at = datetime('now'), status_detail = ?
-			 WHERE provider_id = ?`
+			 WHERE provider_id = ? AND direction = 'outbound' AND COALESCE(transport_kind, transport, 'resend') = 'resend'`
 		)
 		.bind(status, detail ?? null, providerId)
 		.run();
@@ -502,50 +536,18 @@ export async function listEmails(
 }
 
 /**
- * Cheap "has anything been inserted or deleted?" fingerprint. Flag changes
- * (read, star, archive) do not move this, so a live poll can refresh on new
- * mail without fighting the user's current selection.
+ * Cheap "has anything changed?" fingerprint for live sync. Triggers bump the
+ * epoch on every insert and delete (migration 0030), and label, category and
+ * spam edits bump it explicitly, so this reads one row however large the
+ * mailbox is. Flag changes (read, star, archive) do not move it, so a live
+ * poll can refresh on new mail without fighting the user's current selection.
  */
-export function encodeMailboxCursor(
-	messageCount: number,
-	latestRowid: number,
-	epoch = 0
-): string {
-	if (!epoch) return `${messageCount}:${latestRowid}`;
-	return `${messageCount}:${latestRowid}:${epoch}`;
-}
-
-export async function getMailboxCursor(
-	db: D1Database,
-	userId: string,
-	domainId?: string | null
-): Promise<string> {
-	const bindings: unknown[] = [userId];
-	let scope = 'user_id = ?';
-	if (domainId) {
-		scope += ' AND domain_id = ?';
-		bindings.push(domainId);
-	}
-
-	const [row, epochRow] = await Promise.all([
-		db
-			.prepare(
-				`SELECT COUNT(*) AS message_count, COALESCE(MAX(rowid), 0) AS latest_rowid
-				 FROM emails WHERE ${scope}`
-			)
-			.bind(...bindings)
-			.first<{ message_count: number | string | null; latest_rowid: number | string | null }>(),
-		db
-			.prepare('SELECT COALESCE(mailbox_epoch, 0) AS mailbox_epoch FROM users WHERE id = ?')
-			.bind(userId)
-			.first<{ mailbox_epoch: number | string | null }>()
-	]);
-
-	return encodeMailboxCursor(
-		Number(row?.message_count ?? 0),
-		Number(row?.latest_rowid ?? 0),
-		Number(epochRow?.mailbox_epoch ?? 0)
-	);
+export async function getMailboxCursor(db: D1Database, userId: string): Promise<string> {
+	const row = await db
+		.prepare('SELECT mailbox_epoch FROM users WHERE id = ?')
+		.bind(userId)
+		.first<{ mailbox_epoch: number | string | null }>();
+	return String(Number(row?.mailbox_epoch ?? 0));
 }
 
 export async function bumpMailboxEpoch(db: D1Database, userId: string): Promise<void> {
@@ -719,7 +721,16 @@ export async function setEmailFlags(
 		bindings.push(update.isStarred ? 1 : 0);
 	}
 	if (update.archived !== undefined) {
-		assignments.push(update.archived ? "archived_at = datetime('now')" : 'archived_at = NULL');
+		if (update.archived) {
+			// Archive is a destination. Bin (`deleted_at`) and Spam (`spam_at`) both
+			// win over it, so leaving either flag set keeps the row where it was.
+			// An explicit trash or spam flag in the same update still wins below.
+			assignments.push("archived_at = datetime('now')");
+			if (update.trashed === undefined) assignments.push('deleted_at = NULL');
+			if (update.spam === undefined) assignments.push('spam_at = NULL', 'spam_source = NULL');
+		} else {
+			assignments.push('archived_at = NULL');
+		}
 	}
 	if (update.trashed !== undefined) {
 		assignments.push(update.trashed ? "deleted_at = datetime('now')" : 'deleted_at = NULL');
@@ -769,45 +780,49 @@ export async function deleteEmailsPermanently(
 ): Promise<number> {
 	if (ids.length === 0) return 0;
 
-	const placeholders = ids.map(() => '?').join(', ');
-	const owned = await db
-		.prepare(`SELECT id FROM emails WHERE user_id = ? AND id IN (${placeholders})`)
-		.bind(userId, ...ids)
-		.all<{ id: string }>();
-
-	const ownedIds = owned.results.map((row) => row.id);
+	const ownedIds: string[] = [];
+	for (const group of chunkIds([...new Set(ids)])) {
+		const placeholders = group.map(() => '?').join(', ');
+		const owned = await db
+			.prepare(`SELECT id FROM emails WHERE user_id = ? AND id IN (${placeholders})`)
+			.bind(userId, ...group)
+			.all<{ id: string }>();
+		ownedIds.push(...owned.results.map((row) => row.id));
+	}
 	if (ownedIds.length === 0) return 0;
 
-	const ownedPlaceholders = ownedIds.map(() => '?').join(', ');
+	for (const group of chunkIds(ownedIds)) {
+		const placeholders = group.map(() => '?').join(', ');
 
-	if (bucket) {
-		const { results: files } = await db
-			.prepare(
-				`SELECT storage_key FROM email_attachments
-				 WHERE email_id IN (${ownedPlaceholders}) AND storage_key IS NOT NULL`
-			)
-			.bind(...ownedIds)
-			.all<{ storage_key: string }>();
+		if (bucket) {
+			const { results: files } = await db
+				.prepare(
+					`SELECT storage_key FROM email_attachments
+					 WHERE email_id IN (${placeholders}) AND storage_key IS NOT NULL`
+				)
+				.bind(...group)
+				.all<{ storage_key: string }>();
 
-		await Promise.all(files.map((file) => bucket.delete(file.storage_key)));
+			await Promise.all(files.map((file) => bucket.delete(file.storage_key)));
+		}
+
+		// Older D1 databases were created without ON DELETE CASCADE enforcement,
+		// so clear the children explicitly.
+		await db
+			.prepare(`DELETE FROM email_attachments WHERE email_id IN (${placeholders})`)
+			.bind(...group)
+			.run();
+
+		await db
+			.prepare(`DELETE FROM email_labels WHERE email_id IN (${placeholders})`)
+			.bind(...group)
+			.run();
+
+		await db
+			.prepare(`DELETE FROM emails WHERE user_id = ? AND id IN (${placeholders})`)
+			.bind(userId, ...group)
+			.run();
 	}
-
-	// Older D1 databases were created without ON DELETE CASCADE enforcement,
-	// so clear the children explicitly.
-	await db
-		.prepare(`DELETE FROM email_attachments WHERE email_id IN (${ownedPlaceholders})`)
-		.bind(...ownedIds)
-		.run();
-
-	await db
-		.prepare(`DELETE FROM email_labels WHERE email_id IN (${ownedPlaceholders})`)
-		.bind(...ownedIds)
-		.run();
-
-	await db
-		.prepare(`DELETE FROM emails WHERE user_id = ? AND id IN (${ownedPlaceholders})`)
-		.bind(userId, ...ownedIds)
-		.run();
 
 	return ownedIds.length;
 }
@@ -1092,18 +1107,22 @@ export async function listThreadMessages(
 		results.map((message) => message.id)
 	);
 
-	// Every message in the thread can carry attachments — one round trip for all.
-	const placeholders = results.map(() => '?').join(', ');
-	const { results: files } = await db
-		.prepare(
-			`SELECT id, email_id, filename, content_type, size_bytes,
-			        content_disposition, content_id, created_at
-			 FROM email_attachments
-			 WHERE email_id IN (${placeholders})
-			 ORDER BY created_at ASC`
-		)
-		.bind(...results.map((message) => message.id))
-		.all<EmailAttachmentMeta>();
+	// Every message in the thread can carry attachments — one round trip per chunk.
+	const files: EmailAttachmentMeta[] = [];
+	for (const group of chunkIds(results.map((message) => message.id))) {
+		const placeholders = group.map(() => '?').join(', ');
+		const { results: rows } = await db
+			.prepare(
+				`SELECT id, email_id, filename, content_type, size_bytes,
+				        content_disposition, content_id, created_at
+				 FROM email_attachments
+				 WHERE email_id IN (${placeholders})
+				 ORDER BY created_at ASC`
+			)
+			.bind(...group)
+			.all<EmailAttachmentMeta>();
+		files.push(...rows);
+	}
 
 	// The query already filters drafts out, so `status` is a delivery state or null
 	// and needs no further narrowing here.

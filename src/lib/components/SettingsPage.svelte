@@ -17,12 +17,14 @@
 	import { APP_NAME } from '$lib/constants';
 	import { formatDeviceActivity } from '$lib/device-activity';
 	import { intlLocale, t } from '$lib/i18n';
+	import { parseTimestamp } from '$lib/utils/timestamp';
 	import { clientBrand, clientInitials } from '$lib/oauth-brand';
 	import type { ApiTokenSummary, ConnectedApp, Domain, MailAddress, MailLabel } from '$lib/types';
 	import type { SettingsSection } from '$lib/settings-section';
 	import UiThemePicker from './UiThemePicker.svelte';
 	import LocalePicker from './LocalePicker.svelte';
 	import LabelsSettings from './LabelsSettings.svelte';
+	import AiProviderSettings from './AiProviderSettings.svelte';
 
 	type DeviceSession = {
 		id: string;
@@ -94,6 +96,8 @@
 				return t('nav.notifications');
 			case 'labels':
 				return t('nav.labels');
+			case 'ai':
+				return t('nav.ai');
 			case 'shortcuts':
 				return t('nav.shortcuts');
 			case 'all':
@@ -324,11 +328,13 @@
 	}
 
 	function formatDate(value: string): string {
-		return new Date(value).toLocaleDateString(intlLocale($page.data.locale), {
-			month: 'short',
-			day: 'numeric',
-			year: 'numeric'
-		});
+		return (
+			parseTimestamp(value)?.toLocaleDateString(intlLocale($page.data.locale), {
+				month: 'short',
+				day: 'numeric',
+				year: 'numeric'
+			}) ?? ''
+		);
 	}
 
 	$effect(() => {
@@ -1010,6 +1016,10 @@
 
 	{#if show('labels')}
 		<LabelsSettings labels={($page.data.labels ?? []) as MailLabel[]} />
+	{/if}
+
+	{#if show('ai')}
+		<AiProviderSettings scope="user" />
 	{/if}
 
 	{#if section === 'shortcuts'}

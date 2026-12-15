@@ -27,21 +27,25 @@
 	},
 
 	// Prefer `bun run setup` (or `bash scripts/setup.sh`) over editing this by hand.
-	// Mail provider is selected by EMAIL_PROVIDER (resend | cloudflare).
-	// Resend secrets (when EMAIL_PROVIDER=resend or unset):
+	// Mail routes are configured per domain in Admin → Domains. Nightmail is the
+	// default provider for new domains. Nightmail runtime secrets:
+	//   wrangler secret put NIGHTMAIL_API_KEY
+	//   wrangler secret put NIGHTMAIL_WEBHOOK_SECRET
+	// Resend runtime secrets (only if you use Resend):
 	//   wrangler secret put RESEND_API_KEY
 	//   wrangler secret put RESEND_WEBHOOK_SECRET
 	// Optional inbox tabs (TypeSafe):
 	//   wrangler secret put TYPESAFE_API_KEY
-	// Cloudflare Email uses the send_email binding below plus CLOUDFLARE_MAIL_DOMAINS.
+	// Cloudflare Sending uses the send_email binding below.
 	// Locally, put values in .dev.vars (copy .dev.vars.example).
+	//
+	// The optional EMAIL_PROVIDER var picks the provider new domains start with
+	// (nightmail when unset) and, for installs from before per-domain routing,
+	// the provider unpinned legacy domains keep. Upgrading an install that set it
+	// to cloudflare here? Keep that vars block. See "Updating an existing
+	// installation" in the README.
 
-	"vars": {
-		"EMAIL_PROVIDER": "resend",
-		// Dashboard form requires a non-empty value. Keep example.com for
-		// Resend; replace with your domain when EMAIL_PROVIDER=cloudflare.
-		"CLOUDFLARE_MAIL_DOMAINS": "example.com"
-	},
+	"version_metadata": { "binding": "CF_VERSION_METADATA" },
 
 	"send_email": [
 		{
@@ -50,12 +54,19 @@
 		}
 	],
 
+	// Workers AI, offered to admins as the instance's drafting provider. Unused
+	// (and unbilled) until an admin picks it under Admin › AI drafting.
+	"ai": {
+		"binding": "AI",
+		"remote": true
+	},
+
 	"d1_databases": [
 		{
 			"binding": "DB",
 			"database_name": "quickmail",
 			// `bun run setup` fills this in, or: wrangler d1 create <name>
-			"database_id": "8170c047-8717-4634-87c5-e16a9eacc8ee",
+			"database_id": "REPLACE_WITH_YOUR_D1_DATABASE_ID",
 			"migrations_dir": "migrations"
 		}
 	],
@@ -64,7 +75,7 @@
 		{
 			"binding": "ATTACHMENTS",
 			// `bun run setup` creates this, or: wrangler r2 bucket create <name>
-			"bucket_name": "quickmail-attachments","preview_bucket_name": "quickmail-attachments"
+			"bucket_name": "quickmail-attachments"
 		}
 	],
 

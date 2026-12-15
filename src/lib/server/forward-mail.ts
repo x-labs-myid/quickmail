@@ -1,9 +1,9 @@
 import type { D1Database, R2Bucket } from '@cloudflare/workers-types';
 import type { EmailRow, User } from '$lib/types';
 import { readOutboundAttachments } from './attachments';
-import type { EmailProvider } from './email-provider';
+import type { ApiSendPolicy } from './send-policy';
 import { buildForwardedMessages, orderForwardedMessages, type ForwardNote } from './forward';
-import { resolveReplyFromAddress, sendAndStore } from './outbox';
+import { resolveReplyFromAddress, sendAndStore, type OutboundProvider } from './outbox';
 import { parseRecipients } from './send-mail';
 
 export type ForwardRequest = {
@@ -14,6 +14,9 @@ export type ForwardRequest = {
 	text?: string;
 	html?: string;
 	includeAttachments?: boolean;
+	idempotencyKey?: string;
+	/** Set by the route from the credential — never taken from the request body. */
+	apiPolicy?: ApiSendPolicy;
 };
 
 export async function readForwardedAttachments(
@@ -35,7 +38,7 @@ export async function readForwardedAttachments(
 /** Send a new conversation containing one message or a whole ordered thread. */
 export async function sendForwardedMessages(
 	env: { DB: D1Database; ATTACHMENTS: R2Bucket },
-	provider: EmailProvider,
+	provider: OutboundProvider,
 	user: User,
 	originals: EmailRow[],
 	input: ForwardRequest
@@ -71,7 +74,9 @@ export async function sendForwardedMessages(
 		html,
 		attachments,
 		allowCombinedAttachments: ordered.length > 1,
-		subjectMatch: false
+		subjectMatch: false,
+		idempotencyKey: input.idempotencyKey,
+		apiPolicy: input.apiPolicy
 	});
 
 	return { emailId };
