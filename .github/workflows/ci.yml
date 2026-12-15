@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify the template
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install
+        run: bun install --frozen-lockfile
+
+      # Runs first: if a secret leaked, fail before anything else touches it.
+      - name: Check the template is clean
+        run: bun run check:clean
+
+      - name: Typecheck
+        run: bun run check
+
+      - name: Test domain routing and approvals
+        run: bun run test:domains
+
+      - name: Build
+        run: bun run build
+
+  # Shipped migrations are history: a pull request may only add new ones. Its own
+  # job, so a deliberate exception merged red still gets typechecked and built.
+  migrations:
+    name: Check migrations are append-only
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      # Node built-ins only, so no install step.
+      - name: Check migrations
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: node scripts/check-migrations.mjs "$BASE_SHA"
+
+  # Production catalogs: GT_API_KEY and GT_PROJECT_ID are repo Actions secrets.
+  # Skipped on pull requests so forks never see credentials. On main (or a manual
+  # run) the official GT action opens a PR with updated messages/*.json.
+  translate:
+    name: Translate catalogs
+    runs-on: ubuntu-latest
+    if: >-
+      github.actor != 'github-actions[bot]'
+      && !contains(github.event.head_commit.message || '', 'gt-translate/')
+      && (github.event_name == 'workflow_dispatch'
+        || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: generaltranslation/translate@v0
+        with:
+          gt_api_key: ${{ secrets.GT_API_KEY }}
+          gt_project_id: ${{ secrets.GT_PROJECT_ID }}
+          config: gt.config.json
+          inline: false
+          timeout: 3600
+          pr_branch: gt-translate/${{ github.ref_name }}
+          pr_title: Update UI translations from General Translation
