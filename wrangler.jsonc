@@ -66,7 +66,7 @@
 			"binding": "DB",
 			"database_name": "quickmail",
 			// `bun run setup` fills this in, or: wrangler d1 create <name>
-			"database_id": "REPLACE_WITH_YOUR_D1_DATABASE_ID",
+			"database_id": "8170c047-8717-4634-87c5-e16a9eacc8ee",
 			"migrations_dir": "migrations"
 		}
 	],
